@@ -54,7 +54,7 @@ p{margin:0 0 12px;max-width:60ch}
 
 .status{min-height:24px;text-align:center;color:var(--muted);font-size:15px;max-width:34ch}
 .row{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
-.btn{border:0;border-radius:999px;padding:13px 22px;font-weight:600;background:var(--ink2);color:var(--cream)}
+.btn{border:0;text-decoration:none;display:inline-block;border-radius:999px;padding:13px 22px;font-weight:600;background:var(--ink2);color:var(--cream)}
 .btn.main{background:var(--cream);color:var(--ink)}
 .btn.rose{background:var(--rose);color:#2A0F1C}
 .btn.small{padding:8px 14px;font-size:15px}
@@ -132,8 +132,10 @@ nav button[aria-current="page"]{background:var(--cream);color:var(--ink)}
   <div class="stage">
     <button class="record" id="record" aria-label="Skanna kort"><span class="lbl" id="lbl">Skanna kort<small>Hitster eller egna</small></span></button>
     <div class="status" id="status" role="status"></div>
+    <a class="btn main" id="wakeBtn" href="spotify:" hidden>Öppna Spotify</a>
     <div class="row" id="playCtrls" hidden>
       <button class="btn" id="pauseBtn">Pausa</button>
+      <button class="btn" id="replayBtn">Spela om</button>
       <button class="btn rose" id="revealBtn">Visa svar</button>
       <button class="btn main" id="nextBtn">Nästa kort</button>
     </div>
@@ -180,7 +182,7 @@ nav button[aria-current="page"]{background:var(--cream);color:var(--ink)}
 <!-- SETTINGS -->
 <section class="view" id="v-set">
   <h1>Inställningar</h1>
-  <p class="quiet">Version 9</p>
+  <p class="quiet">Version 10</p>
   <div class="panel">
     <h2 style="margin-top:0">Spotify</h2>
     <p class="quiet" id="authState">Inte ansluten.</p>
@@ -358,14 +360,14 @@ async function searchTracks(artist, title, limit = 5){
 
 /* ---------- Play flow ---------- */
 let current = null;      // { uri, artist, title, year }
-let lastCode = null;
 let pendingKey = null;   // card key being learned
 let paused = false;
 
 function setStatus(t){ $("status").textContent = t || ""; }
 function setLabel(main, sub){ $("lbl").innerHTML = ""; $("lbl").append(main); if (sub){ const s = document.createElement("small"); s.textContent = sub; $("lbl").append(s); } }
 function resetPlay(){
-  current = null; paused = false;
+  current = null; paused = false; pendingEntry = null;
+  $("wakeBtn").hidden = true;
   $("record").classList.remove("spin");
   setLabel("Skanna kort", "Hitster eller egna");
   $("playCtrls").hidden = true; $("answer").classList.remove("on");
@@ -434,10 +436,17 @@ $("lSearch").onclick = async () => {
   }catch(e){ handleErr(e); }
 };
 
+/* Spotify on a phone falls asleep a while after it stops playing, and then it
+   disappears from the device list. So: remember the phone that last worked, keep
+   the song on repeat so Spotify stays awake between turns, and when it has gone
+   to sleep, offer a button that opens Spotify and retry as soon as the player
+   comes back to this page. */
+let pendingEntry = null;
+async function devices(){ const d = await api("/me/player/devices"); return d.devices || []; }
 async function pickDevice(){
-  const d = await api("/me/player/devices");
-  const saved = store.get("device", "");
-  return d.devices.find(x => x.id === saved) || d.devices.find(x => x.is_active) || d.devices.find(x => x.type === "Smartphone") || d.devices[0] || null;
+  const list = await devices();
+  const saved = store.get("device", ""), last = store.get("lastDevice", "");
+  return list.find(x => x.id === saved) || list.find(x => x.id === last) || list.find(x => x.is_active) || list.find(x => x.type === "Smartphone") || list[0] || null;
 }
 async function sendPlay(entry, devId){
   await api("/me/player/play" + (devId ? "?device_id=" + devId : ""), { method:"PUT", body:JSON.stringify({ uris:[entry.uri], position_ms:0 }) });
@@ -446,55 +455,81 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
 async function nowPlayingUri(){
   try{ const j = await api("/me/player/currently-playing"); return j && j.item ? j.item.uri : null; }catch(e){ return null; }
 }
+const noDevice = () => Object.assign(new Error("NODEVICE"), { status:404 });
+let busy = false;
 async function play(entry){
-  setStatus("Startar låten…");
-  let dev = await pickDevice();
-  if (!dev) throw Object.assign(new Error("NODEVICE"), { status:404 });
-  try{ await sendPlay(entry, dev.id); }
-  catch(e){
-    if (e.status !== 404) throw e;
-    await api("/me/player", { method:"PUT", body:JSON.stringify({ device_ids:[dev.id], play:false }) });
-    await wait(600);
-    await sendPlay(entry, dev.id);
-  }
-  // Check that Spotify actually switched, retry once if not
-  await wait(1200);
-  if ((await nowPlayingUri()) !== entry.uri){
-    await sendPlay(entry, dev.id).catch(() => {});
-    await wait(1200);
-    if ((await nowPlayingUri()) !== entry.uri){
-      setStatus("Spotify bytte inte låt. Öppna Spotify-appen en kort stund, gå tillbaka hit och skanna kortet igen.");
-      lastCode = null;
-      return;
+  if (busy) return;
+  busy = true; pendingEntry = entry;
+  try{
+    setStatus("Startar låten…"); $("wakeBtn").hidden = true;
+    const dev = await pickDevice();
+    if (!dev) throw noDevice();
+    try{ await sendPlay(entry, dev.id); }
+    catch(e){
+      if (e.status !== 404) throw e;
+      await api("/me/player", { method:"PUT", body:JSON.stringify({ device_ids:[dev.id], play:false }) }).catch(() => {});
+      await wait(700);
+      try{ await sendPlay(entry, dev.id); }catch(e2){ if (e2.status === 404) throw noDevice(); throw e2; }
     }
-  }
-  current = entry; paused = false;
-  setStatus("");
-  $("record").classList.add("spin");
-  setLabel("Spelar", "Gissa året");
-  $("aYear").textContent = entry.year || "?";
-  $("aArtist").textContent = entry.artist;
-  $("aTitle").textContent = entry.title;
-  $("answer").classList.remove("on");
-  $("playCtrls").hidden = false;
+    // Check that Spotify actually switched, retry once if not
+    await wait(1000);
+    if ((await nowPlayingUri()) !== entry.uri){
+      await sendPlay(entry, dev.id).catch(() => {});
+      await wait(1200);
+      if ((await nowPlayingUri()) !== entry.uri) throw noDevice();
+    }
+    store.set("lastDevice", dev.id);
+    api("/me/player/repeat?state=track&device_id=" + dev.id, { method:"PUT" }).catch(() => {});
+    pendingEntry = null;
+    current = entry; paused = false;
+    setStatus("");
+    $("record").classList.add("spin");
+    setLabel("Spelar", "Gissa året");
+    $("pauseBtn").textContent = "Pausa";
+    $("aYear").textContent = entry.year || "?";
+    $("aArtist").textContent = entry.artist;
+    $("aTitle").textContent = entry.title;
+    $("answer").classList.remove("on");
+    $("playCtrls").hidden = false;
+  } finally { busy = false; }
 }
 
 function handleErr(e){
   console.error(e);
+  $("wakeBtn").hidden = true;
   if (e.message === "NOAUTH") setStatus("Anslut Spotify under Inställningar först.");
-  else if (e.message === "NODEVICE" || e.reason === "NO_ACTIVE_DEVICE") setStatus("Ingen Spotify-enhet hittades. Öppna Spotify-appen, spela något kort och kom tillbaka hit.");
+  else if (e.message === "NODEVICE" || e.reason === "NO_ACTIVE_DEVICE"){
+    setStatus("Spotify har somnat. Tryck på knappen, vänta tills Spotify öppnats och kom sedan tillbaka hit, så startar låten.");
+    $("wakeBtn").hidden = false;
+  }
   else if (e.status === 403) setStatus("Spotify nekade. Uppspelning kräver Premium, och ditt konto måste vara tillagt i appens användarlista.");
   else setStatus("Något gick fel: " + e.message);
 }
 
+// Back from the Spotify app: try the waiting song again
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && pendingEntry && !busy){
+    wait(800).then(() => play(pendingEntry)).catch(handleErr);
+  }
+});
+
 $("pauseBtn").onclick = async () => {
+  const dev = store.get("lastDevice", "");
+  const q = dev ? "?device_id=" + dev : "";
   try{
-    await api(paused ? "/me/player/play" : "/me/player/pause", { method:"PUT" });
-    paused = !paused;
+    if (!paused){
+      await api("/me/player/pause" + q, { method:"PUT" });
+      paused = true;
+    } else {
+      try{ await api("/me/player/play" + q, { method:"PUT" }); }
+      catch(e){ await play(current); return; }   // Spotify slept during the pause: start the song again
+      paused = false;
+    }
     $("pauseBtn").textContent = paused ? "Spela" : "Pausa";
     $("record").classList.toggle("spin", !paused);
   }catch(e){ handleErr(e); }
 };
+$("replayBtn").onclick = () => { if (current) play(current).catch(handleErr); };
 $("revealBtn").onclick = () => $("answer").classList.add("on");
 $("nextBtn").onclick = () => { resetPlay(); openCam(); };
 $("record").onclick = () => { resetPlay(); setStatus(""); openCam(); };
@@ -526,12 +561,8 @@ async function openCam(){
       ctx.drawImage(v, (v.videoWidth - s) / 2, (v.videoHeight - s) / 2, s, s, 0, 0, size, size);
       const code = jsQR(ctx.getImageData(0, 0, size, size).data, size, size, { inversionAttempts:"attemptBoth" });
       if (code && code.data){
-        if (code.data === lastCode){
-          document.querySelector(".cam .hint").textContent = "Det kortet spelades nyss. Visa nästa kort.";
-        } else {
-          seenCount = code.data === seen ? seenCount + 1 : 1; seen = code.data;
-          if (seenCount >= 3){ lastCode = code.data; closeCam(); handleScan(code.data); return; }
-        }
+        seenCount = code.data === seen ? seenCount + 1 : 1; seen = code.data;
+        if (seenCount >= 3){ closeCam(); handleScan(code.data); return; }
       }
     }
     requestAnimationFrame(tick);
