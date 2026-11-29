@@ -505,11 +505,19 @@ async function openCam(){
     stream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:"environment" }, audio:false });
   }catch(e){ setStatus("Appen fick inte använda kameran. Tillåt kameran i webbläsarens inställningar."); return; }
   const v = $("video"); v.srcObject = stream; await v.play();
-  document.querySelector(".cam .hint").textContent = "Håll QR-koden i rutan";
+  const hint = document.querySelector(".cam .hint");
+  hint.textContent = "Kameran startar…";
   $("cam").classList.add("on"); scanning = true;
+  // Give the player a moment before reading, and require the same code twice in a row
+  const armAt = performance.now() + 1500;
+  let armed = false, seen = null, seenCount = 0;
   const cv = $("scanCanvas"), ctx = cv.getContext("2d", { willReadFrequently:true });
   const tick = () => {
     if (!scanning) return;
+    if (!armed){
+      if (performance.now() < armAt){ requestAnimationFrame(tick); return; }
+      armed = true; hint.textContent = "Håll QR-koden i rutan";
+    }
     if (v.readyState === v.HAVE_ENOUGH_DATA){
       const s = Math.min(v.videoWidth, v.videoHeight), size = Math.min(640, s);
       cv.width = cv.height = size;
@@ -519,7 +527,8 @@ async function openCam(){
         if (code.data === lastCode){
           document.querySelector(".cam .hint").textContent = "Det kortet spelades nyss. Visa nästa kort.";
         } else {
-          lastCode = code.data; closeCam(); handleScan(code.data); return;
+          seenCount = code.data === seen ? seenCount + 1 : 1; seen = code.data;
+          if (seenCount >= 3){ lastCode = code.data; closeCam(); handleScan(code.data); return; }
         }
       }
     }
