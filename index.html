@@ -182,7 +182,7 @@ nav button[aria-current="page"]{background:var(--cream);color:var(--ink)}
 <!-- SETTINGS -->
 <section class="view" id="v-set">
   <h1>Inställningar</h1>
-  <p class="quiet">Version 10</p>
+  <p class="quiet">Version 11</p>
   <div class="panel">
     <h2 style="margin-top:0">Spotify</h2>
     <p class="quiet" id="authState">Inte ansluten.</p>
@@ -279,6 +279,11 @@ async function tokenRequest(params){
 }
 async function handleRedirect(){
   const q = new URLSearchParams(location.search);
+  // A QR code can carry the Client ID (?cid=...) so new players never have to type it
+  if (q.get("cid")){
+    store.set("cid", q.get("cid").trim());
+    if (!q.get("code")){ history.replaceState(null, "", REDIRECT); return; }
+  }
   if (q.get("code")){
     try{ await tokenRequest({ grant_type:"authorization_code", code:q.get("code"), redirect_uri:REDIRECT, client_id:store.get("cid",""), code_verifier:store.get("verifier","") }); }
     catch(e){ alert(e.message); }
